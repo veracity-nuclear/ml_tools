@@ -13,7 +13,7 @@ import pandas as pd
 from ml_tools.utils.status_bar import StatusBar
 from ml_tools.model.feature_perturbator import FeaturePerturbator
 
-FeatureTransform = Callable[[np.ndarray], np.ndarray]
+FeatureTransform = Callable[[ArrayLike], ArrayLike]
 
 
 def _featurewise_state_series_chunk(args):
@@ -70,6 +70,29 @@ def _process_state_series(args):
     """Worker helper for parallel SeriesCollection feature processing."""
     series, transforms = args
     return series.process_features(transforms)
+
+
+def _is_plain_value(value: ArrayLike) -> bool:
+    """Return True for arrays, sequences and scalars, False for array-like objects."""
+    return isinstance(value, (np.ndarray, list, tuple)) or np.isscalar(value)
+
+
+def _split_processed_feature(data: ArrayLike, num_states: int) -> List[ArrayLike]:
+    """Split a transformed feature batch into one value per state.
+
+    Values returned in a list or tuple are kept as they are, so a transform can
+    produce array-like objects. Any other batch is split by row as an array.
+    """
+    if isinstance(data, (list, tuple)):
+        assert len(data) == num_states, f"Transform output has {len(data)} rows, expected {num_states}"
+        return [np.atleast_1d(value) if np.isscalar(value) else value for value in data]
+
+    data = np.asarray(data)
+    if num_states == 1 and data.ndim <= 1:
+        return [data.reshape(-1).copy()]
+    assert data.ndim > 0 and data.shape[0] == num_states, \
+        f"Transform output has shape {data.shape}, expected {num_states} rows"
+    return [np.atleast_1d(row).copy() for row in data]
 
 
 class State:
@@ -185,8 +208,8 @@ class State:
         ----------
         transforms : Dict[str, FeatureTransform]
             Mapping from feature name to transform. Each transform accepts a
-            2D array with one row for this state and returns a transformed 2D
-            array with one row.
+            batch holding this state's value and returns a batch holding one
+            transformed value. See :meth:`StateSeries.process_features`.
 
         Returns
         -------
@@ -775,9 +798,11 @@ class StateSeries:
         Parameters
         ----------
         transforms : Dict[str, FeatureTransform]
-            Mapping from feature name to transform. Each transform accepts a
-            2D array with shape ``(num_states, feature_width)`` and returns a
-            transformed 2D array with the same number of rows.
+            Mapping from feature name to transform. Each transform accepts one
+            batch with the feature values of every state and returns one
+            transformed value per state. Numeric features are passed as a 2D
+            array with shape ``(num_states, feature_width)``. Features holding
+            other array-like objects are passed as a list of those objects.
 
         Returns
         -------
@@ -791,20 +816,18 @@ class StateSeries:
         assert all(feature in self.features for feature in transforms), \
             f"One or more features are missing from StateSeries: {list(transforms.keys())}"
 
-        feature_order = list(transforms.keys())
-        feature_sizes = {}
-        processed_columns = []
+        processed_features = {}
         for feature, transform in transforms.items():
-            data = self.to_array(features=[feature])
-            data = transform(data)
-            data = data[:, np.newaxis] if data.ndim == 1 else np.vstack(data)
-            feature_sizes[feature] = data.shape[1]
-            processed_columns.append(data)
+            batch = [state[feature] for state in self.states]
+            if all(_is_plain_value(value) for value in batch):
+                batch = self.to_array(features=[feature])
+            processed_features[feature] = _split_processed_feature(transform(batch), len(self.states))
 
-        processed_array = np.hstack(processed_columns)
-        return StateSeries.from_array(processed_array,
-                                      feature_order=feature_order,
-                                      feature_sizes=feature_sizes)
+        return StateSeries([
+            State({feature: values[state_index]
+                   for feature, values in processed_features.items()})
+            for state_index in range(len(self.states))
+        ])
 
     def to_numpy(self, features: List[str] = None) -> np.ndarray:
         """Convert to a 2D NumPy array: rows are states, columns are features
@@ -1415,9 +1438,10 @@ class SeriesCollection:
         Parameters
         ----------
         transforms : Dict[str, FeatureTransform]
-            Mapping from feature name to transform. Each transform accepts a
-            2D array for a single state series and returns a transformed 2D
-            array with the same number of rows.
+            Mapping from feature name to transform. Each transform accepts the
+            batch of values for a single state series and returns one
+            transformed value per state. See
+            :meth:`StateSeries.process_features`.
         num_procs : int
             Number of worker processes to use across state series.
             When greater than 1, transforms must be picklable.

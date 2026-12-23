@@ -243,6 +243,7 @@ class PredictionStrategy(ABC):
         """
         assert num_procs > 0, f"num_procs must be > 0, got {num_procs}"
 
+        # NoProcessing leaves values unchanged, so skip the cost of process_features.
         if all(isinstance(processor, NoProcessing) for processor in features.values()):
             return series_collection.to_array(list(features))
 
@@ -289,6 +290,7 @@ class PredictionStrategy(ABC):
             f"Predicted output dim {data_array.shape[2]} does not match expected {total_size}"
 
         processed_collection = SeriesCollection.from_array(data_array, feature_order, feature_sizes, series_lengths)
+        # NoProcessing leaves values unchanged, so skip the cost of process_features.
         if all(isinstance(processor, NoProcessing) for processor in features.values()):
             return processed_collection
 

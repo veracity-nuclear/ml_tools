@@ -21,6 +21,16 @@ def test_minmax_normalize():
     assert_allclose(postprocessed_data, orig_data)
 
 
+def test_array_like_vector_batch():
+    processor = MinMaxNormalize(0.0, 10.0)
+
+    orig_data = [np.array([1.0, 2.0]), np.array([5.0, 6.0])]
+    preprocessed = processor.preprocess(orig_data)
+
+    assert preprocessed.shape == (2, 2)
+    assert_allclose(preprocessed, np.array([[0.1, 0.2], [0.5, 0.6]]))
+    assert_allclose(processor.postprocess(preprocessed), np.asarray(orig_data))
+
 
 def test_no_processing():
     orig_data = np.array([2., 5., 6., 8.])
@@ -34,7 +44,6 @@ def test_no_processing():
     # Test postprocess
     postprocessed_data = processor.postprocess(preprocessed_data)
     assert_allclose(postprocessed_data, orig_data)
-
 
 
 def test_read_write_functions():

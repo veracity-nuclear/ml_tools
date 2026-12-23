@@ -299,6 +299,24 @@ def test_state_series_process_features():
     assert_allclose(processed[0]["b"], [1.0])
     assert_allclose(processed[1]["b"], [2.0])
 
+def test_state_series_process_features_array_like_objects():
+    class Reading:
+        def __init__(self, value):
+            self.value = value
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([self.value], dtype=dtype)
+
+    series = StateSeries([State({"a": Reading(1.0)}), State({"a": Reading(2.0)})])
+
+    # Array-like objects reach the transform unconverted and can be returned from it
+    doubled = series.process_features({"a": lambda batch: [Reading(2.0 * item.value) for item in batch]})
+    assert [state["a"].value for state in doubled] == [2.0, 4.0]
+    assert_allclose(doubled.to_array(), [[2.0], [4.0]])
+
+    with pytest.raises(AssertionError):
+        series.process_features({"a": lambda batch: [batch[0]]})
+
 def test_series_collection_featurewise_parallel():
     left = SeriesCollection([
         StateSeries([State({"a": 1.0}), State({"a": 2.0})]),
