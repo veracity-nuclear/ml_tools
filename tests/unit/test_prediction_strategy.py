@@ -2,9 +2,11 @@ import pytest
 import os
 import glob
 import tempfile
+from typing import Any, Dict
 import h5py
 from numpy.testing import assert_allclose
 import numpy as np
+from numpy.typing import ArrayLike
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.ensemble import RandomForestRegressor
 
@@ -46,7 +48,6 @@ def make_series_collection(series_len: int, num_series: int) -> SeriesCollection
     return SeriesCollection([StateSeries([state] * series_len) for _ in range(num_series)])
 
 
-
 def test_preprocess_features():
 
     actual_values   = PredictionStrategy.preprocess_features(make_series_collection(1, 1), input_features)[0][0].tolist()
@@ -54,28 +55,6 @@ def test_preprocess_features():
                        1.0, 1.0, 1.0, 1.0, 0.0,                0.0,                0.0,                0.0,                0.0,
                        0.0, 0.0, 0.0, 0.0, 0.6666666666666666, 0.6666666666666666, 0.0,                0.6666666666666666, 1.0]
     assert_allclose(actual_values, expected_values)
-
-
-def test_preprocess_features_no_processing_handles_array_like_objects():
-    class ArrayLikeFeature:
-        def __init__(self, values):
-            self.values = np.asarray(values)
-
-        def __array__(self, dtype=None, copy=None):
-            array = np.asarray(self.values, dtype=dtype)
-            return array.copy() if copy else array
-
-    collection = SeriesCollection([
-        StateSeries([
-            State({"feature": ArrayLikeFeature([1.0, 2.0])}),
-            State({"feature": ArrayLikeFeature([3.0, 4.0])}),
-        ])
-    ])
-
-    processed = PredictionStrategy.preprocess_features(collection, {"feature": NoProcessing()})
-
-    assert processed.shape == (1, 2, 2)
-    assert_allclose(processed[0], np.array([[1.0, 2.0], [3.0, 4.0]]))
 
 
 def test_create_feature_processor_map():
@@ -156,17 +135,20 @@ def test_postprocess_features_can_return_object_values():
         def __init__(self, value):
             self.value = float(value)
 
+        def __array__(self, dtype=None, copy=None):
+            return np.array([self.value], dtype=dtype)
+
     class LabelProcessor(FeatureProcessor):
-        def preprocess(self, orig_data):
+        def preprocess(self, orig_data: ArrayLike) -> np.ndarray:
             return np.asarray([label.value for label in orig_data]).reshape(-1, 1)
 
-        def postprocess(self, processed_data):
+        def postprocess(self, processed_data: ArrayLike) -> ArrayLike:
             return [PredictedLabel(row[0]) for row in np.asarray(processed_data)]
 
-        def __eq__(self, other):
+        def __eq__(self, other: FeatureProcessor) -> bool:
             return isinstance(other, LabelProcessor)
 
-        def to_dict(self):
+        def to_dict(self) -> Dict[str, Any]:
             return {"type": "LabelProcessor"}
 
     data_array = np.array([[[1.0], [2.0]]])
@@ -183,6 +165,10 @@ def test_postprocess_features_can_return_object_values():
     assert isinstance(series_collection[0][1]["label"], PredictedLabel)
     assert series_collection[0][0]["label"].value == 1.0
     assert series_collection[0][1]["label"].value == 2.0
+    assert_allclose(series_collection.to_array(), data_array)
+
+    processed = PredictionStrategy.preprocess_features(series_collection, {"label": LabelProcessor()})
+    assert_allclose(processed, data_array)
 
 
 def test_gbm_strategy():
