@@ -13,7 +13,6 @@ from ml_tools.model import register_prediction_strategy
 from ml_tools.model.gbm_strategy import GBMStrategy
 from ml_tools.model.nn_strategy import NNStrategy
 from ml_tools.model.sklearn_strategy import SklearnStrategy
-from ml_tools.model.feature_processor import NoProcessing
 
 @register_prediction_strategy()  # registers under 'EnhancedPODStrategy' by default
 class EnhancedPODStrategy(PredictionStrategy):
@@ -156,15 +155,15 @@ class EnhancedPODStrategy(PredictionStrategy):
 
     def _add_theta(self,
                    train_data: SeriesCollection,
-                   test_data: Optional[SeriesCollection] = None,
+                   validation_data: Optional[SeriesCollection] = None,
                    scaling_vector: np.ndarray = None,
                    num_procs: int = 1) -> None:
         if scaling_vector is None:
             scaling_vector = self._scaling_vector()
 
         self._add_theta_to_collection(train_data, scaling_vector, num_procs)
-        if test_data is not None:
-            self._add_theta_to_collection(test_data, scaling_vector, num_procs)
+        if validation_data is not None:
+            self._add_theta_to_collection(validation_data, scaling_vector, num_procs)
 
     def _compute_pod(self, data: SeriesCollection) -> None:
         self._max_svd_size = self._max_svd_size or len(data)
@@ -196,23 +195,27 @@ class EnhancedPODStrategy(PredictionStrategy):
 
     def train(self,
               train_data: SeriesCollection,
-              test_data: Optional[SeriesCollection] = None,
-              num_procs: int = 1) -> None:
+              validation_data: Optional[SeriesCollection] = None,
+              num_procs: int = 1,
+              *,
+              validation_split: float = 0.2,
+              validation_seed: Optional[int] = 42) -> None:
+        """Train the enhanced POD and theta models using the supplied validation policy."""
 
         # compute pod matrix
         self._compute_pod(train_data)
 
         # add theta_xi to collections for training
         # TODO: disable training theta in parallel because it collides with lightgbm somehow
-        self._add_theta(train_data, test_data, scaling_vector=self._scaling_vector())
+        self._add_theta(train_data, validation_data, scaling_vector=self._scaling_vector())
 
         # train models
         for model in self._theta_model:
-            if self._theta_model_type in ["NN", "SKLEARN"]:
-                # NN and sklearn need combined data for multi-output
-                model.train(train_data + test_data, num_procs=num_procs)
-            else:
-                model.train(train_data, test_data, num_procs=num_procs)
+            model.train(train_data,
+                        validation_data,
+                        num_procs=num_procs,
+                        validation_split=validation_split,
+                        validation_seed=validation_seed)
 
     def _predict_theta(self, collection: SeriesCollection) -> np.ndarray:
         if self._theta_model_type in ["NN", "SKLEARN"]:
@@ -297,6 +300,7 @@ class EnhancedPODStrategy(PredictionStrategy):
         super().load_model(h5_group)
 
         self._num_moments    = int(h5_group['num_moments'][()])
+        self._max_svd_size   = int(h5_group['max_svd_size'][()])
         self._pod_matrix     = h5_group['pod_mat'][()]
         self._singular_values = h5_group['singular_values'][()]
         theta_model_type_bytes = bytes(h5_group['theta_model_type'][()])
@@ -344,18 +348,11 @@ class EnhancedPODStrategy(PredictionStrategy):
         file_name = file_name if file_name.endswith(".h5") else file_name + ".h5"
         assert os.path.exists(file_name), f"file name = {file_name}"
 
+        instance = cls.__new__(cls)
+        PredictionStrategy.__init__(instance)
         with h5py.File(file_name, "r") as h5_file:
-            r = int(h5_file['num_moments'][()])
-            theta_model_type = bytes(h5_file['theta_model_type'][()]).decode('utf-8')
-        new_pod = cls(
-            input_features={'dummy_input': NoProcessing()},
-            predicted_features='dummy_output',
-            num_moments=r,
-            theta_model_type=theta_model_type
-        )
-        new_pod.load_model(h5py.File(file_name, "r"))
-
-        return new_pod
+            instance.load_model(h5_file)
+        return instance
 
     @classmethod
     def _from_params_dict(cls,

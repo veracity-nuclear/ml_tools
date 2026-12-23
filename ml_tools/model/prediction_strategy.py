@@ -1,7 +1,8 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import List, Dict, Optional, Type, Union, Sequence, Any
+from typing import List, Dict, Mapping, Optional, Type, Union, Sequence, Any
 from concurrent.futures import ProcessPoolExecutor
+import warnings
 import numpy as np
 import h5py
 
@@ -15,6 +16,37 @@ from ml_tools.model.feature_processor import (
 FeatureSpec = Union[Dict[str, FeatureProcessor], str, Sequence[str]]
 
 
+def merge_input_features(models: Mapping[str, PredictionStrategy]) -> Dict[str, FeatureProcessor]:
+    """Merge compatible input processor maps from named prediction strategies.
+
+    Parameters
+    ----------
+    models : Mapping[str, PredictionStrategy]
+        Named strategies whose input feature definitions should be combined.
+
+    Returns
+    -------
+    Dict[str, FeatureProcessor]
+        Ordered union of the strategies' input feature definitions.
+
+    Raises
+    ------
+    AssertionError
+        If multiple strategies define different processors for the same input
+        feature.
+    """
+    combined = {}
+    for model_name, model in models.items():
+        for name, processor in model.input_features.items():
+            if name in combined and combined[name] != processor:
+                raise AssertionError(
+                    f"Input processor mismatch for '{name}' in model '{model_name}'; "
+                    "access input_features on the individual models."
+                )
+            combined.setdefault(name, processor)
+    return combined
+
+
 class PredictionStrategy(ABC):
     """ An abstract class for prediction strategies. Not meant to be instantiated directly.
 
@@ -22,6 +54,8 @@ class PredictionStrategy(ABC):
     ----------
     input_features : Dict[str, FeatureProcessor]
         Input feature and processor pairs, keyed by feature name.
+    input_feature_names : List[str]
+        Ordered input feature names.
     predicted_features : Dict[str, FeatureProcessor]
         Output feature and processor pairs, keyed by feature name.
     isTrained : bool
@@ -41,6 +75,10 @@ class PredictionStrategy(ABC):
             self._input_features[feature] = processor
 
     @property
+    def input_feature_names(self) -> List[str]:
+        return list(self.input_features)
+
+    @property
     def predicted_features(self) -> Dict[str, FeatureProcessor]:
         return self._predicted_features
 
@@ -48,11 +86,12 @@ class PredictionStrategy(ABC):
     def predicted_features(self, predicted_features: FeatureSpec) -> None:
         predicted_features = self.create_feature_processor_map(predicted_features)
         assert len(predicted_features) > 0, "predicted_features must be non-empty"
+        input_feature_names = set(self.input_feature_names)
         self._predicted_features = {}
         for feature, processor in predicted_features.items():
             assert isinstance(feature, str) and feature, "predicted feature keys must be non-empty strings"
             assert isinstance(processor, FeatureProcessor), f"Invalid processor for '{feature}'"
-            assert feature not in self.input_features, f"'{feature}' is also an input feature"
+            assert feature not in input_feature_names, f"'{feature}' is also an input feature"
             self._predicted_features[feature] = processor
         self._predicted_feature_order = list(predicted_features.keys())
         self._predicted_feature_sizes = None
@@ -144,18 +183,40 @@ class PredictionStrategy(ABC):
 
 
     @abstractmethod
-    def train(self, train_data: SeriesCollection, test_data: Optional[SeriesCollection] = None, num_procs: int = 1) -> None:
-        """ The method that trains the prediction strategy given a set of training data and testing data
+    def train(self,
+              train_data: SeriesCollection,
+              validation_data: Optional[SeriesCollection] = None,
+              num_procs: int = 1,
+              *,
+              validation_split: float = 0.2,
+              validation_seed: Optional[int] = 42) -> None:
+        """Train the prediction strategy using an optional validation policy.
 
         Parameters
         ----------
         train_data : SeriesCollection
-            The state series to use for training
-        test_data : SeriesCollection
-            The state series to use for testing the trained model
-            (NOTE: not all prediction strategies will require providing training / testing data as part of training)
+            State series used to fit the model.
+        validation_data : SeriesCollection, optional
+            State series used for validation by strategies that require it. When
+            supplied, this collection takes precedence over validation_split and
+            is not included in model parameter updates.
         num_procs : int
-            The number of parallel processors to use when training
+            Number of parallel processors used during training.
+        validation_split : float
+            Fraction of train_data reserved for validation when validation_data
+            is omitted and the strategy requires validation. Must be strictly
+            between 0 and 1 when used. Because whole series are assigned, the
+            realized fraction may differ for small collections.
+        validation_seed : int, optional
+            Random seed used when splitting train_data for validation.
+
+        Notes
+        -----
+        Strategies that do not require validation accept and ignore
+        validation_data, validation_split, and validation_seed. Strategies that
+        require validation must use explicit validation_data when supplied and
+        otherwise derive it from train_data using validation_split and
+        validation_seed.
         """
 
 
@@ -271,14 +332,18 @@ class PredictionStrategy(ABC):
         h5_group : h5py.Group
             An opened, writeable HDF5 group or file handle
         """
-        pred_group = h5_group.create_group('predicted_features')
+        # Vector columns follow insertion order, not alphabetical feature names.
+        # Track groups for older readers and store explicit order for new readers.
+        pred_group = h5_group.create_group('predicted_features', track_order=True)
         pred_order = self.predicted_feature_names
+        h5_group.create_dataset('predicted_feature_order', data=pred_order, dtype=h5py.string_dtype())
         for name in pred_order:
             self.predicted_features[name].to_hdf5(pred_group.create_group(name))
         if self._predicted_feature_sizes is not None:
             sizes = [self._predicted_feature_sizes[name] for name in pred_order]
             h5_group.create_dataset('predicted_feature_sizes', data=sizes)
-        input_features_group = h5_group.create_group('input_features')
+        input_features_group = h5_group.create_group('input_features', track_order=True)
+        h5_group.create_dataset('input_feature_order', data=list(self.input_features), dtype=h5py.string_dtype())
         for name, feature in self.input_features.items():
             feature.to_hdf5(input_features_group.create_group(name))
 
@@ -291,7 +356,7 @@ class PredictionStrategy(ABC):
             An opened HDF5 group or file handle
         """
         pred_group = h5_group['predicted_features']
-        pred_order = list(pred_group.keys())
+        pred_order = self._read_feature_order(h5_group, 'predicted_features', 'predicted_feature_order')
         predicted_features = {}
         for name in pred_order:
             # Read the type from the HDF5 group instead of using the feature name
@@ -300,13 +365,68 @@ class PredictionStrategy(ABC):
         self.predicted_features = predicted_features
         if 'predicted_feature_sizes' in h5_group:
             sizes = [int(v) for v in h5_group['predicted_feature_sizes'][()]]
+            if len(sizes) != len(pred_order):
+                raise ValueError('predicted_feature_sizes does not match the output feature order')
             self._predicted_feature_sizes = dict(zip(pred_order, sizes))
         input_features = {}
-        for name, feature in h5_group['input_features'].items():
+        input_order = self._read_feature_order(h5_group, 'input_features', 'input_feature_order')
+        for name in input_order:
+            feature = h5_group['input_features'][name]
             # Read the type from the HDF5 group instead of using the feature name
             processor_type = feature['type'][()].decode('utf-8')
             input_features[name] = build_feature_processor(processor_type, feature)
         self.input_features = input_features
+
+    @staticmethod
+    def from_hdf5_group(group: h5py.Group) -> PredictionStrategy:
+        """Build a registered prediction strategy from an HDF5 group.
+
+        Parameters
+        ----------
+        group : h5py.Group
+            HDF5 group containing a serialized prediction strategy and its
+            ``strategy_type`` identifier.
+
+        Returns
+        -------
+        PredictionStrategy
+            Reconstructed instance of the registered prediction-strategy
+            subclass identified by the group.
+        """
+        strategy_type = group.attrs.get('strategy_type')
+        if strategy_type is None and 'strategy_type' in group:
+            strategy_type = group['strategy_type'][()]
+        if isinstance(strategy_type, np.ndarray):
+            strategy_type = strategy_type[()]
+        if isinstance(strategy_type, (bytes, np.bytes_)):
+            strategy_type = strategy_type.decode('utf-8')
+
+        strategy_cls = _PREDICTION_STRATEGY_REGISTRY.get(strategy_type)
+        if strategy_cls is None:
+            raise KeyError(f"Unknown PredictionStrategy type in HDF5: {strategy_type}")
+
+        instance = strategy_cls.__new__(strategy_cls)
+        PredictionStrategy.__init__(instance)
+        instance.load_model(group)
+        return instance
+
+    @staticmethod
+    def _read_feature_order(h5_group: h5py.Group, group_name: str, order_name: str) -> List[str]:
+        if order_name not in h5_group:
+            # Legacy files did not save order. Their original training order
+            # cannot be inferred here; callers need the original configuration.
+            if len(h5_group[group_name]) > 1:
+                warnings.warn(
+                    f"Legacy model has multiple {group_name} but does not record their order; "
+                    "the loaded order may not match the original training order.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return list(h5_group[group_name])
+        order = h5_group[order_name].asstr()[()].tolist()
+        if len(order) != len(set(order)) or set(order) != set(h5_group[group_name]):
+            raise ValueError(f'{order_name} does not match {group_name}')
+        return order
 
     @classmethod
     @abstractmethod
@@ -349,7 +469,7 @@ class PredictionStrategy(ABC):
         series_lengths = [len(series) for series in series_collection]
         return PredictionStrategy.postprocess_features(raw_predictions,
                                                        series_lengths,
-                                                       self._predicted_feature_order,
+                                                       self.predicted_feature_names,
                                                        self._predicted_feature_sizes,
                                                        self.predicted_features,
                                                        num_procs=num_procs)
@@ -430,7 +550,7 @@ class PredictionStrategy(ABC):
         assert num_procs > 0, f"num_procs must be > 0, got {num_procs}"
         state = series_collection[0][0]
         self._predicted_feature_sizes = {name: int(len(state[name]))
-                                         for name in self._predicted_feature_order}
+                                         for name in self.predicted_feature_names}
 
         targets = PredictionStrategy.preprocess_features(series_collection,
                                                          self.predicted_features,
@@ -545,18 +665,23 @@ class PredictionStrategy(ABC):
                        **params)
         return instance
 
+    def _serialized_input_features(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Serialize input features, or return ``None`` when they are derived."""
+        return self.features_to_dict(self.input_features)
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize this strategy to the canonical payload format.
 
         Returns
         -------
         Dict[str, Any]
-            Strategy payload with ``strategy_type``, serialized ``input_features``,
-            serialized ``predicted_features``, and strategy-specific ``params``.
+            Strategy payload with ``strategy_type``, serialized or derived
+            ``input_features``, serialized ``predicted_features``, and
+            strategy-specific ``params``.
         """
         return {
             "strategy_type": type(self).__name__,
-            "input_features": self.features_to_dict(self.input_features),
+            "input_features": self._serialized_input_features(),
             "predicted_features": self.features_to_dict(self.predicted_features),
             "params": self._params_to_dict(),
         }
