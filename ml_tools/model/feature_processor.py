@@ -146,7 +146,7 @@ class MinMaxNormalize(FeatureProcessor):
         data = np.asarray(orig_data)
         return (data - self.min)/(self.max - self.min)
 
-    def postprocess(self, processed_data: ArrayLike) -> np.ndarray:
+    def postprocess(self, processed_data: ArrayLike) -> ArrayLike:
         data = np.asarray(processed_data)
         return data * (self.max - self.min) + self.min
 
@@ -180,7 +180,7 @@ class NoProcessing(FeatureProcessor):
     def preprocess(self, orig_data: ArrayLike) -> np.ndarray:
         return np.array(orig_data, copy=True)
 
-    def postprocess(self, processed_data: ArrayLike) -> np.ndarray:
+    def postprocess(self, processed_data: ArrayLike) -> ArrayLike:
         return np.array(processed_data, copy=True)
 
     def __eq__(self, other: FeatureProcessor) -> bool:

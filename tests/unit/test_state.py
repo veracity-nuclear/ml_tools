@@ -222,8 +222,8 @@ def test_state_process_features():
     state = State({"a": np.array([1.0, 2.0]), "b": np.array([3.0]), "c": np.array([4.0])})
 
     processed = state.process_features({
-        "a": lambda data: np.asarray(data) * 2.0,
-        "b": lambda data: np.asarray(data) + 10.0,
+        "a": lambda data: data * 2.0,
+        "b": lambda data: data + 10.0,
     })
 
     assert list(processed.features.keys()) == ["a", "b"]
@@ -288,8 +288,8 @@ def test_state_series_process_features():
     ])
 
     processed = series.process_features({
-        "a": lambda data: np.asarray(data) + 1.0,
-        "b": lambda data: np.asarray(data) / 10.0,
+        "a": lambda data: data + 1.0,
+        "b": lambda data: data / 10.0,
     })
 
     assert len(processed) == 2
@@ -298,6 +298,24 @@ def test_state_series_process_features():
     assert_allclose(processed[1]["a"], [4.0, 5.0])
     assert_allclose(processed[0]["b"], [1.0])
     assert_allclose(processed[1]["b"], [2.0])
+
+def test_state_series_process_features_array_like_objects():
+    class Reading:
+        def __init__(self, value):
+            self.value = value
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([self.value], dtype=dtype)
+
+    series = StateSeries([State({"a": Reading(1.0)}), State({"a": Reading(2.0)})])
+
+    # Array-like objects reach the transform unconverted and can be returned from it
+    doubled = series.process_features({"a": lambda batch: [Reading(2.0 * item.value) for item in batch]})
+    assert [state["a"].value for state in doubled] == [2.0, 4.0]
+    assert_allclose(doubled.to_array(), [[2.0], [4.0]])
+
+    with pytest.raises(AssertionError):
+        series.process_features({"a": lambda batch: [batch[0]]})
 
 def test_series_collection_featurewise_parallel():
     left = SeriesCollection([
@@ -363,8 +381,8 @@ def test_series_collection_process_features():
     ])
 
     processed = collection.process_features({
-        "a": lambda data: np.asarray(data) - 1.0,
-        "b": lambda data: np.asarray(data) * 2.0,
+        "a": lambda data: data - 1.0,
+        "b": lambda data: data * 2.0,
     })
 
     assert len(processed) == 2
